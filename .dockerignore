@@ -1,2 +1,5 @@
 *
 !Dockerfile
+!lms2012/open_first/LEGOBoard.config
+!lms2012/open_first/uImage
+!lms2012/open_first/scripts/extract_symvers.py

@@ -5,6 +5,8 @@ sync
 var=$(printf 'HostStr=%s SerialStr=%s' $(cat /home/root/lms2012/sys/settings/BrickName) $(cat /home/root/lms2012/sys/settings/BTser))
 echo $var > /home/root/lms2012/sys/settings/UsbInfo.dat
 
+echo 4 > /proc/sys/kernel/printk
+
 #insmod ${PWD}/mod/nbd.ko
 ${PWD}/uf2d&
 insmod ${PWD}/mod/d_iic.ko `cat /home/root/lms2012/sys/settings/HwId`
@@ -13,8 +15,23 @@ insmod ${PWD}/mod/d_power.ko `cat /home/root/lms2012/sys/settings/HwId`
 insmod ${PWD}/mod/d_pwm.ko `cat /home/root/lms2012/sys/settings/HwId`
 insmod ${PWD}/mod/d_ui.ko `cat /home/root/lms2012/sys/settings/HwId`
 insmod ${PWD}/mod/d_analog.ko `cat /home/root/lms2012/sys/settings/HwId`
+
+# Wait for uf2d to initialize /dev/nbd0 size before exposing USB mass storage
+_nbd_wait=0
+while [ $_nbd_wait -lt 40 ]; do
+  _nbd_sz=$(cat /sys/block/nbd0/size 2>/dev/null)
+  if [ -n "$_nbd_sz" ] && [ "$_nbd_sz" != "0" ]; then
+    break
+  fi
+  usleep 50000
+  _nbd_wait=$((_nbd_wait + 1))
+done
+
 #insmod ${PWD}/mod/d_usbdev.ko `cat /home/root/lms2012/sys/settings/UsbInfo.dat`
-insmod ${PWD}/mod/d_usbdev.ko `cat /home/root/lms2012/sys/settings/UsbInfo.dat` file=/dev/nbd0
+# stall=0 prevents TI MUSB bulk endpoint stall timeouts on Windows hosts (~30-60s Explorer delay).
+# removable=1 exposes the virtual UF2 drive as removable media (RMB=1).
+# Interface 0 (HID / WebHID) is unaffected.
+insmod ${PWD}/mod/d_usbdev.ko `cat /home/root/lms2012/sys/settings/UsbInfo.dat` file=/dev/nbd0 stall=0 removable=1
 insmod ${PWD}/mod/d_usbhost.ko
 insmod ${PWD}/mod/d_sound.ko `cat /home/root/lms2012/sys/settings/HwId`
 insmod ${PWD}/mod/d_bt.ko `cat /home/root/lms2012/sys/settings/HwId`
@@ -31,8 +48,6 @@ chmod 666 /dev/lms_usbhost
 chmod 666 /dev/lms_sound
 chmod 666 /dev/lms_iic
 chmod 666 /dev/lms_bt
-
-echo 4 > /proc/sys/kernel/printk
 
 cd ..
 ls -R > /dev/null

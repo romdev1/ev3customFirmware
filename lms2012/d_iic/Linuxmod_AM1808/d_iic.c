@@ -452,6 +452,74 @@ void      IicWrite(char *pString)
 UBYTE     IicConfigured[INPUTS];
 IICPORT   IicPort[INPUTS];
 
+/* Configurable I2C clock speed support (replaces hardcoded 10 kHz / 50 us half-period):
+ * - Default operating speed: 100 kHz (tunable at runtime via /sys/module/d_iic/parameters/IicSpeed)
+ * - Auto-detection probe & LEGO NXT Sonar/Temp sensors automatically use safe 10 kHz
+ * - Per-port speed override (1..500 kHz, or 0 for auto) via IIC_SET_SPEED ioctl or write("/dev/lms_iic", "S<port|*> <khz>")
+ */
+#define   IIC_DEFAULT_SPEED_KHZ           100
+#define   IIC_PROBE_SPEED_KHZ             10
+#define   IIC_LEGACY_SPEED_KHZ            10
+#define   IIC_MIN_SPEED_KHZ               1
+#define   IIC_MAX_SPEED_KHZ               500
+
+static unsigned int IicSpeed = IIC_DEFAULT_SPEED_KHZ;
+static unsigned int IicPortSpeedOverride[INPUTS] = { 0, 0, 0, 0 };
+static UBYTE        IicPortLegacySlow[INPUTS]    = { 0, 0, 0, 0 };
+
+static unsigned int IicKHzToHalfPeriodUs(unsigned int SpeedKHz)
+{
+  unsigned int HalfPeriod;
+
+  if (SpeedKHz < IIC_MIN_SPEED_KHZ)
+  {
+    SpeedKHz = IIC_MIN_SPEED_KHZ;
+  }
+  if (SpeedKHz > IIC_MAX_SPEED_KHZ)
+  {
+    SpeedKHz = IIC_MAX_SPEED_KHZ;
+  }
+  /* FIQ timer runs at 24 MHz with 24*time ticks per half SCL cycle => f_SCL = 500 kHz / time_us */
+  HalfPeriod = (500U + (SpeedKHz / 2U)) / SpeedKHz;
+  if (HalfPeriod < 1U)
+  {
+    HalfPeriod = 1U;
+  }
+  return HalfPeriod;
+}
+
+static unsigned int IicGetPortSpeedKHz(UBYTE Port, UBYTE IsProbe)
+{
+  unsigned int Speed;
+
+  if (Port < INPUTS && IicPortSpeedOverride[Port] != 0)
+  {
+    Speed = IicPortSpeedOverride[Port];
+  }
+  else if (IsProbe)
+  {
+    Speed = IIC_PROBE_SPEED_KHZ;
+  }
+  else if (Port < INPUTS && IicPortLegacySlow[Port])
+  {
+    Speed = IIC_LEGACY_SPEED_KHZ;
+  }
+  else
+  {
+    Speed = IicSpeed;
+  }
+
+  if (Speed < IIC_MIN_SPEED_KHZ)
+  {
+    Speed = IIC_MIN_SPEED_KHZ;
+  }
+  if (Speed > IIC_MAX_SPEED_KHZ)
+  {
+    Speed = IIC_MAX_SPEED_KHZ;
+  }
+  return Speed;
+}
+
 static    IIC  IicDefault;
 static    IIC *pIic   =  &IicDefault;
 
@@ -524,7 +592,7 @@ static UBYTE IicPortBusy(UBYTE Port)
 }
 
 
-static RESULT IicPortSend(UBYTE Port)
+static RESULT IicPortSendEx(UBYTE Port, UBYTE IsProbe)
 {
   RESULT  Result = OK;
 
@@ -557,11 +625,16 @@ static RESULT IicPortSend(UBYTE Port)
   IicCtrl.data_package[Port].clock_state      =  1;
   IicCtrl.data_package[Port].transfer_state   =  TRANSFER_START;
 
-  iic_fiq_start_transfer(50,1);
+  iic_fiq_start_transfer(IicKHzToHalfPeriodUs(IicGetPortSpeedKHz(Port, IsProbe)), 1);
 
 #endif
 
   return (Result);
+}
+
+static RESULT IicPortSend(UBYTE Port)
+{
+  return IicPortSendEx(Port, 0);
 }
 
 
@@ -672,7 +745,7 @@ DATA8     IicPortType[INPUTS];
 IICSTR    IicStrings[INPUTS];
 
 
-#define   IIC_TIMER_RESOLUTION            20 // [100u]
+#define   IIC_TIMER_RESOLUTION            10 // [100u] (1.0 ms tick, was 2.0 ms)
 static    struct hrtimer Device1Timer;
 static    ktime_t        Device1Time;
 
@@ -701,6 +774,7 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
       case IIC_INIT :
       { // Initialise port hardware
 
+        IicPortLegacySlow[Port]     =  0;
         memset((void*)IicStrings[Port].Manufacturer,0,IIC_NAME_LENGTH + 1);
         memset((void*)IicStrings[Port].SensorType,0,IIC_NAME_LENGTH + 1);
         IicPort[Port].State         =  IIC_ENABLE;
@@ -751,7 +825,7 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
 
       case IIC_NXT_TEMP_WRITE :
       {
-        IicPortSend(Port);
+        IicPortSendEx(Port, 1);
         IicPort[Port].Timer       =  0;
         IicPort[Port].State       =  IIC_NXT_TEMP_READ;
       }
@@ -763,6 +837,7 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
         {
           if (TmpBuffer[0] == 0x60)
           {
+            IicPortLegacySlow[Port]     =  1;
             memcpy((void*)IicStrings[Port].Manufacturer,(void*)"LEGO",IIC_NAME_LENGTH);
             IicStrings[Port].Manufacturer[IIC_NAME_LENGTH]  =  0;
             memcpy((void*)IicStrings[Port].SensorType,(void*)"Temp.",IIC_NAME_LENGTH);
@@ -808,7 +883,7 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
 
       case IIC_MANUFACTURER_WRITE :
       {
-        IicPortSend(Port);
+        IicPortSendEx(Port, 1);
         IicPort[Port].Timer       =  0;
         IicPort[Port].State       =  IIC_MANUFACTURER_READ;
       }
@@ -884,7 +959,7 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
 
       case IIC_TYPE_WRITE :
       {
-        IicPortSend(Port);
+        IicPortSendEx(Port, 1);
         IicPort[Port].Timer       =  0;
         IicPort[Port].State       =  IIC_TYPE_READ;
       }
@@ -901,6 +976,17 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
           {
             memcpy((void*)IicStrings[Port].SensorType,(void*)"Store",IIC_NAME_LENGTH);
             IicStrings[Port].Manufacturer[IIC_NAME_LENGTH]  =  0;
+          }
+
+          /* Keep 10 kHz automatically for legacy LEGO NXT Ultrasonic (Sonar) */
+          if ((strncmp((char*)IicStrings[Port].Manufacturer, "LEGO", 4) == 0) &&
+              (strncmp((char*)IicStrings[Port].SensorType, "Sonar", 5) == 0))
+          {
+            IicPortLegacySlow[Port]   =  1;
+          }
+          else
+          {
+            IicPortLegacySlow[Port]   =  0;
           }
 
           (*pIic).Changed[Port]       =  1;
@@ -1006,16 +1092,26 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
 
       case IIC_WAITING :
       {
-        if (++(IicPort[Port].Timer) >= ((MIN_IIC_REPEAT_TIME * 10) / IIC_TIMER_RESOLUTION))
+        if (IicPort[Port].Result == START)
         {
-          if (IicPort[Port].Result == START)
+          if ((IicPort[Port].Time == 0) ||
+              (++(IicPort[Port].Timer) >= ((MIN_IIC_REPEAT_TIME * 10) / IIC_TIMER_RESOLUTION)))
           {
             if (IicPortBusy(Port) == 0)
             {
               IicPort[Port].Result      =  BUSY;
               IicPort[Port].Timer       =  0;
-              IicPort[Port].State       =  IIC_WRITING;
+              IicPortSend(Port);
+              ++(IicPort[Port].Timer);
+              IicPort[Port].State       =  IIC_READING;
             }
+          }
+        }
+        else
+        {
+          if (IicPort[Port].Timer < 0xFFFF)
+          {
+            ++(IicPort[Port].Timer);
           }
         }
       }
@@ -1134,7 +1230,8 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
         }
         else
         {
-          if (++(IicPort[Port].Timer) >= (UWORD)(IicPort[Port].Time / (IIC_TIMER_RESOLUTION / 10)))
+          if ((IicPort[Port].Time == 0) ||
+              (++(IicPort[Port].Timer) >= (UWORD)(IicPort[Port].Time / (IIC_TIMER_RESOLUTION / 10))))
           {
             IicPort[Port].Timer       =  0;
             IicPort[Port].State       =  IIC_WRITING;
@@ -1146,6 +1243,7 @@ static enum hrtimer_restart Device1TimerInterrupt1(struct hrtimer *pTimer)
       case IIC_EXIT :
       {
         IicPortDisable(Port);
+        IicPortLegacySlow[Port]                 =  0;
         IicPort[Port]                           =  IicPortDefault;
 
         (*pIic).Status[Port]                    =  0;
@@ -1336,6 +1434,52 @@ static int Device1Ioctl(struct inode *pNode, struct file *File, unsigned int Req
     }
     break;
 
+    case IIC_SET_SPEED :
+    {
+      IICSPEED SpeedCfg;
+      if (copy_from_user(&SpeedCfg, (const void __user *)Pointer, sizeof(SpeedCfg)) == 0)
+      {
+        unsigned int khz = (SpeedCfg.SpeedKHz > 0) ? (unsigned int)SpeedCfg.SpeedKHz : 0;
+        if (khz > IIC_MAX_SPEED_KHZ)
+        {
+          khz = IIC_MAX_SPEED_KHZ;
+        }
+        if (SpeedCfg.Port < 0)
+        {
+          for (Port = 0; Port < INPUTS; Port++)
+          {
+            IicPortSpeedOverride[Port] = khz;
+          }
+        }
+        else if (SpeedCfg.Port < INPUTS)
+        {
+          IicPortSpeedOverride[(UBYTE)SpeedCfg.Port] = khz;
+        }
+      }
+    }
+    break;
+
+    case IIC_GET_SPEED :
+    {
+      IICSPEED SpeedCfg;
+      if (copy_from_user(&SpeedCfg, (const void __user *)Pointer, sizeof(SpeedCfg)) == 0)
+      {
+        if (SpeedCfg.Port >= 0 && SpeedCfg.Port < INPUTS)
+        {
+          SpeedCfg.SpeedKHz = (DATA16)IicGetPortSpeedKHz((UBYTE)SpeedCfg.Port, 0);
+        }
+        else
+        {
+          SpeedCfg.SpeedKHz = (DATA16)IicSpeed;
+        }
+        if (copy_to_user((void __user *)Pointer, &SpeedCfg, sizeof(SpeedCfg)))
+        {
+          /* ignored */
+        }
+      }
+    }
+    break;
+
   }
 
   return (0);
@@ -1344,11 +1488,40 @@ static int Device1Ioctl(struct inode *pNode, struct file *File, unsigned int Req
 
 static ssize_t Device1Write(struct file *File,const char *Buffer,size_t Count,loff_t *Data)
 {
-  int     Lng     = 0;
+  char    CmdBuf[32];
+  size_t  CopyLen = (Count < sizeof(CmdBuf) - 1) ? Count : (sizeof(CmdBuf) - 1);
 
-  Lng           =  Count;
+  /* Optional text control interface: "S<0-3|*> <khz>" (0 = auto, 1..500 = kHz) */
+  if (CopyLen >= 4 && copy_from_user(CmdBuf, Buffer, CopyLen) == 0)
+  {
+    CmdBuf[CopyLen] = '\0';
+    if (CmdBuf[0] == 'S' || CmdBuf[0] == 's')
+    {
+      unsigned int khz = 0;
+      if (CmdBuf[1] == '*' && sscanf(CmdBuf + 2, "%u", &khz) == 1)
+      {
+        int p;
+        if (khz > IIC_MAX_SPEED_KHZ)
+        {
+          khz = IIC_MAX_SPEED_KHZ;
+        }
+        for (p = 0; p < INPUTS; p++)
+        {
+          IicPortSpeedOverride[p] = khz;
+        }
+      }
+      else if (CmdBuf[1] >= '0' && CmdBuf[1] < '0' + INPUTS && sscanf(CmdBuf + 2, "%u", &khz) == 1)
+      {
+        if (khz > IIC_MAX_SPEED_KHZ)
+        {
+          khz = IIC_MAX_SPEED_KHZ;
+        }
+        IicPortSpeedOverride[CmdBuf[1] - '0'] = khz;
+      }
+    }
+  }
 
-  return (Lng);
+  return (Count);
 }
 
 
@@ -1542,6 +1715,8 @@ static void Device1Exit(void)
 
 #ifndef PCASM
 module_param (HwId, charp, 0);
+module_param (IicSpeed, uint, 0644);
+MODULE_PARM_DESC(IicSpeed, "Default I2C bus speed in kHz (1..500, default 100; 10 kHz auto for LEGO NXT Sonar/Temp)");
 #endif
 
 static int ModuleInit(void)

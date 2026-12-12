@@ -102,7 +102,7 @@ static const uint8_t boot_sector_hdr[62] = {
     0x00,                                           /* Reserved = 0 */
     0x29,                                           /* ExtendedBootSignature = 0x29 */
     0x42, 0x00, 0x42, 0x00,                         /* VolumeSerialNumber = 0x00420042 */
-    'E', 'V', '3', 0, 0, 0, 0, 0, 0, 0, 0,          /* VolumeLabel */
+    'E', 'V', '3', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', /* VolumeLabel (FAT16 space-padded) */
     'F', 'A', 'T', '1', '6', ' ', ' ', ' '          /* FilesystemIdentifier */
 };
 
@@ -137,6 +137,59 @@ static uint32_t  next_cluster = 2;
 static Cluster  *clusters_head = NULL;
 static Cluster  *clusters_tail = NULL;
 static DirEntry *root_dents = NULL;
+
+/* Precomputed FAT16 table and read cache for fast Windows Explorer mounting */
+static uint16_t *fat_table = NULL;
+static uint32_t  fat_table_len = 0;
+static Cluster  *cached_cl = NULL;
+static uint32_t  cached_cl_start = 0;
+static int       cached_fd = -1;
+
+static void close_read_cache(void)
+{
+    if (cached_fd >= 0) {
+        close(cached_fd);
+        cached_fd = -1;
+    }
+    cached_cl = NULL;
+    cached_cl_start = 0;
+}
+
+static void build_fat_table(void)
+{
+    uint32_t cl_no = 2;
+    Cluster *cl;
+
+    free(fat_table);
+    fat_table_len = next_cluster;
+    fat_table = (uint16_t *)calloc(fat_table_len, sizeof(uint16_t));
+    if (fat_table == NULL) {
+        fat_table_len = 0;
+        return;
+    }
+
+    /* FAT[0] low byte must match BPB MediaDescriptor (0xF8) */
+    fat_table[0] = 0xfff8;
+    fat_table[1] = 0xffff;
+
+    for (cl = clusters_head; cl != NULL; cl = cl->next) {
+        uint32_t i;
+        for (i = 0; i + 1 < cl->num_clusters; i++) {
+            if (cl_no < fat_table_len) {
+                fat_table[cl_no] = (uint16_t)(cl_no + 1);
+            }
+            cl_no++;
+        }
+        if (cl_no < fat_table_len) {
+            if (cl->next && (cl->next->flags & CL_FLAG_CONT)) {
+                fat_table[cl_no] = (uint16_t)(cl_no + 1);
+            } else {
+                fat_table[cl_no] = 0xffff;
+            }
+        }
+        cl_no++;
+    }
+}
 
 static uint32_t  last_dir_flags = 0;
 static char      path_buf[300];
@@ -173,12 +226,24 @@ static int same_base(const char *a, const char *b)
 
 static void read_fat_sector(uint16_t *dst, int start_idx)
 {
+    if (fat_table != NULL && start_idx >= 0) {
+        uint32_t idx = (uint32_t)start_idx;
+        if (idx < fat_table_len) {
+            uint32_t count = fat_table_len - idx;
+            if (count > 256U) {
+                count = 256U;
+            }
+            memcpy(dst, fat_table + idx, count * sizeof(uint16_t));
+        }
+        return;
+    }
+
     int idx = -start_idx;
     uint32_t cl_no = 2;
     Cluster *cl;
 
     if (idx >= 0) {
-        *dst++ = 0xfff0;
+        *dst++ = 0xfff8;
     }
     idx++;
     if (idx > 255) {
@@ -273,8 +338,6 @@ static void add_cluster(Cluster *cl, DirEntry *ent)
     }
 
     cl->entry = ent;
-    logmsg("add cluster: flags=%d size=%d numcl=%d",
-           (int)cl->flags, (int)cl->st.st_size, (int)cl->num_clusters);
 }
 
 static int is_fat_char(int c)
@@ -324,13 +387,6 @@ restart:
                 goto restart;
             }
         }
-        logmsg("setname: %s [%s] cl=%s @ %d sz=%d dents=%d",
-               e->long_name,
-               e->short_name,
-               e->cluster ? e->cluster->data : "(no data)",
-               (int)e->start_cluster,
-               (int)e->size,
-               (int)e->num_dents);
     }
 }
 
@@ -429,7 +485,7 @@ static void add_root_raw_file(const char *name, const char *real_path, int size)
     }
     cl->flags = CL_FLAG_RAW;
     strcpy(cl->data, real_path);
-    cl->num_clusters = (uint32_t)((size + 255) / 256);
+    cl->num_clusters = (uint32_t)((size + 511) / 512);
     cl->st.st_size = size;
     add_cluster(cl, ent);
 }
@@ -502,14 +558,17 @@ void write_block(uint32_t block_no, const uint8_t *data)
         return;
     }
 
-    write_count++;
-
-    /* Only handle valid UF2 blocks */
+    /* Only handle valid UF2 blocks — do not count Windows metadata writes
+     * (FAT dirty bit, System Volume Information) as UF2 uploads, preventing
+     * spurious USB disconnect/re-enumeration loops that stall Explorer & WebHID. */
     if (blk->magicStart0 != UF2_MAGIC_START0 ||
         blk->magicStart1 != UF2_MAGIC_START1 ||
         blk->magicEnd != UF2_MAGIC_END) {
         return;
     }
+
+    write_count++;
+    close_read_cache();
 
     /* Extract filename embedded after payload in UF2 file container */
     char *fname = NULL;
@@ -755,6 +814,9 @@ void init_fat(void)
     vol = addRootText("EV3", "");
     vol->attrs = 0x28; /* ATTR_VOLUME_ID | ATTR_ARCHIVE */
     vol->num_dents = 1;
+
+    build_fat_table();
+    logmsg("uf2d FAT ready: %u clusters", (unsigned int)next_cluster);
 }
 
 static void unix_to_fat_time(time_t t, uint16_t *date_out, uint16_t *time_out)
@@ -829,21 +891,36 @@ static void read_dir_sector(uint8_t *dst, DirEntry *dents, int sector_idx)
 static void read_data_cluster(uint8_t *dst, uint32_t cluster_idx)
 {
     uint32_t orig_idx = cluster_idx;
-    Cluster *cl;
+    Cluster *cl = NULL;
+    uint32_t offset_in_cl = 0;
 
-    for (cl = clusters_head; cl != NULL; cl = cl->next) {
-        if (cluster_idx < cl->num_clusters) {
-            break;
+    /* Fast path: check cached cluster (handles sequential file/dir reads in O(1)) */
+    if (cached_cl != NULL &&
+        orig_idx >= cached_cl_start &&
+        orig_idx < cached_cl_start + cached_cl->num_clusters) {
+        cl = cached_cl;
+        offset_in_cl = orig_idx - cached_cl_start;
+    } else {
+        uint32_t start = 0;
+        for (cl = clusters_head; cl != NULL; cl = cl->next) {
+            if (orig_idx < start + cl->num_clusters) {
+                offset_in_cl = orig_idx - start;
+                break;
+            }
+            start += cl->num_clusters;
         }
-        cluster_idx -= cl->num_clusters;
-    }
-
-    if (cl == NULL) {
-        return;
+        if (cl == NULL) {
+            return;
+        }
+        if (cl != cached_cl) {
+            close_read_cache();
+            cached_cl = cl;
+            cached_cl_start = start;
+        }
     }
 
     if (cl->dents != NULL) {
-        read_dir_sector(dst, cl->dents, (int)cluster_idx);
+        read_dir_sector(dst, cl->dents, (int)offset_in_cl);
         return;
     }
 
@@ -853,43 +930,51 @@ static void read_data_cluster(uint8_t *dst, uint32_t cluster_idx)
     }
 
     if (cl->flags & CL_FLAG_RAW) {
-        const char *path = (cl->data[0] == '/') ? cl->data : map_virtual_path(cl->data);
-        int fd;
-
         memset(dst, '\n', NBD_BLOCK_SIZE);
-        fd = open(path, O_RDONLY);
-        if (fd < 0) {
-            return;
+        if (cached_fd < 0) {
+            const char *path = (cl->data[0] == '/') ? cl->data : map_virtual_path(cl->data);
+            if (path == NULL) {
+                return;
+            }
+            cached_fd = open(path, O_RDONLY);
+            if (cached_fd < 0) {
+                return;
+            }
         }
-        lseek(fd, (off_t)(cluster_idx * NBD_BLOCK_SIZE), SEEK_SET);
-        if (read(fd, dst, NBD_BLOCK_SIZE) < 0) {
+        lseek(cached_fd, (off_t)(offset_in_cl * NBD_BLOCK_SIZE), SEEK_SET);
+        if (read(cached_fd, dst, NBD_BLOCK_SIZE) < 0) {
             /* ignored */
         }
-        close(fd);
         return;
     }
 
     if (cl->flags & CL_FLAG_UF2) {
         UF2_Block *blk = (UF2_Block *)dst;
-        int fd;
         ssize_t nread = -1;
         size_t flen;
 
         blk->magicStart0 = UF2_MAGIC_START0;
         blk->magicStart1 = UF2_MAGIC_START1;
         blk->flags = UF2_FLAG_FILE_CONTAINER;
-        blk->targetAddr = cluster_idx * 256U;
+        blk->targetAddr = offset_in_cl * 256U;
         blk->payloadSize = 256U;
         blk->blockNo = (orig_idx + 2U) - cl->entry->start_cluster;
         blk->numBlocks = cl->entry->size / 512U;
         blk->fileSize = (uint32_t)cl->st.st_size;
         blk->magicEnd = UF2_MAGIC_END;
 
-        fd = open(map_virtual_path(cl->data), O_RDONLY);
-        if (fd >= 0) {
-            lseek(fd, (off_t)blk->targetAddr, SEEK_SET);
-            nread = read(fd, blk->data, 256);
-            close(fd);
+        if (cached_fd < 0) {
+            const char *path = map_virtual_path(cl->data);
+            if (path != NULL) {
+                cached_fd = open(path, O_RDONLY);
+            }
+        }
+        if (cached_fd >= 0) {
+            lseek(cached_fd, (off_t)blk->targetAddr, SEEK_SET);
+            nread = read(cached_fd, blk->data, 256);
+        }
+        if (nread < 0) {
+            nread = 0;
         }
         blk->payloadSize = (uint32_t)nread;
 

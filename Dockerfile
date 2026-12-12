@@ -9,6 +9,10 @@ RUN dpkg --add-architecture i386 && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        git \
+        gcc \
+        libc6-dev \
+        python3 \
         bzip2 \
         tar \
         make \
@@ -48,6 +52,26 @@ RUN mkdir -p /opt/ev3-include && \
 ENV PATH="/opt/arm-2009q1/bin:${PATH}"
 ENV CROSS_COMPILE="arm-none-linux-gnueabi-"
 ENV EV3_EXTRA_INC="/opt/ev3-include"
+ENV EV3_KERNEL="/opt/ev3-kernel"
+
+# Prepare the EV3 Linux 2.6.33-rc4 kernel headers/scripts and extract exact Module.symvers
+# from the prebuilt 1.10E uImage so out-of-tree kernel modules (e.g. d_iic.ko) build with
+# 100% matching vermagic and CONFIG_MODVERSIONS CRCs.
+COPY lms2012/open_first/LEGOBoard.config /tmp/LEGOBoard.config
+COPY lms2012/open_first/uImage /tmp/uImage
+COPY lms2012/open_first/scripts/extract_symvers.py /tmp/extract_symvers.py
+
+RUN git clone --depth 1 --filter=blob:none --sparse https://github.com/mindboards/ev3sources.git /tmp/ev3k && \
+    cd /tmp/ev3k && \
+    git sparse-checkout set extra/linux-03.20.00.13 && \
+    mv /tmp/ev3k/extra/linux-03.20.00.13 /opt/ev3-kernel && \
+    rm -rf /tmp/ev3k && \
+    cp /tmp/LEGOBoard.config /opt/ev3-kernel/.config && \
+    cd /opt/ev3-kernel && \
+    yes "" | make ARCH=arm CROSS_COMPILE=arm-none-linux-gnueabi- oldconfig && \
+    make ARCH=arm CROSS_COMPILE=arm-none-linux-gnueabi- modules_prepare && \
+    python3 /tmp/extract_symvers.py /tmp/uImage /opt/ev3-kernel/Module.symvers && \
+    rm -f /tmp/LEGOBoard.config /tmp/uImage /tmp/extract_symvers.py
 
 # Helper entrypoint that stages sources into Linux tmpfs/ext4 (/tmp/src) so the
 # 32-bit CodeSourcery 2009q1 compiler and tar/mkfs.cramfs work seamlessly even
@@ -63,6 +87,9 @@ cp -f lms2012/Linux_AM1808/lms2012 /workspace/lms2012/lms2012/Linux_AM1808/lms20
 cp -f lms2012/Linux_AM1808/sys/lms2012 /workspace/lms2012/lms2012/Linux_AM1808/sys/lms2012\n\
 cp -f lms2012/Linux_AM1808/sys/uf2d /workspace/lms2012/lms2012/Linux_AM1808/sys/uf2d\n\
 cp -f lms2012/Linux_AM1808/sys/lib/*.so /workspace/lms2012/lms2012/Linux_AM1808/sys/lib/\n\
+if [ -f lms2012/Linux_AM1808/sys/mod/d_iic.ko ]; then\n\
+  cp -f lms2012/Linux_AM1808/sys/mod/d_iic.ko /workspace/lms2012/lms2012/Linux_AM1808/sys/mod/d_iic.ko\n\
+fi\n\
 if [ -f open_first/EV3-1.10E-custom.bin ]; then\n\
   cp -f open_first/EV3-1.10E-custom.bin /workspace/lms2012/open_first/EV3-1.10E-custom.bin\n\
 fi\n\

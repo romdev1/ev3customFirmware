@@ -6,11 +6,13 @@ CC            := $(CROSS_COMPILE)gcc
 STRIP         := $(CROSS_COMPILE)strip
 
 EV3_EXTRA_INC ?= /opt/ev3-include
+EV3_KERNEL    ?= /opt/ev3-kernel
 BUILD_DIR     ?= /tmp/ev3-build
 SYSROOT_LIB   := $(BUILD_DIR)/sysroot/lib
 OUT_ROOT      := lms2012/Linux_AM1808
 OUT_SYS       := $(OUT_ROOT)/sys
 OUT_LIB       := $(OUT_SYS)/lib
+OUT_MOD       := $(OUT_SYS)/mod
 
 COMMON_INC := \
 	-Ilms2012/source \
@@ -37,11 +39,12 @@ LIBS_ALL := \
 
 VM_BIN   := $(OUT_SYS)/lms2012
 UF2D_BIN := $(OUT_SYS)/uf2d
+DIIC_MOD := $(OUT_MOD)/d_iic.ko
 
-.PHONY: all libs vm uf2d sysroot firmware clean
+.PHONY: all libs vm uf2d d_iic sysroot firmware clean
 
-all: sysroot libs vm uf2d
-	@echo "=== EV3 1.10E userspace build complete ==="
+all: sysroot libs vm uf2d d_iic
+	@echo "=== EV3 1.10E userspace & d_iic.ko build complete ==="
 
 # Extract target ARM shared libraries (libbluetooth, libdbus-1, libusb-1.0)
 # directly from LEGO's official rootfs archive for exact ABI linking
@@ -123,6 +126,20 @@ $(UF2D_BIN): uf2d/source/main.c uf2d/source/fat.c uf2d/source/uf2d.h
 	@mkdir -p $(OUT_SYS)
 	$(CC) $(CFLAGS_UF2) -o $@ uf2d/source/main.c uf2d/source/fat.c
 	$(STRIP) $@
+
+d_iic: $(DIIC_MOD)
+
+$(DIIC_MOD): d_iic/Linuxmod_AM1808/d_iic.c d_iic/Linuxmod_AM1808/d_iic.h lms2012/source/lms2012.h
+	@if [ -d "$(EV3_KERNEL)" ]; then \
+		mkdir -p $(OUT_MOD); \
+		MAKEFLAGS= make -C $(EV3_KERNEL) MOD=d_iic M=$(CURDIR)/d_iic/Linuxmod_AM1808 ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) modules; \
+		cp -f d_iic/Linuxmod_AM1808/d_iic.ko $@; \
+		rm -rf d_iic/Linuxmod_AM1808/*.o d_iic/Linuxmod_AM1808/*.ko d_iic/Linuxmod_AM1808/*.mod.c \
+		       d_iic/Linuxmod_AM1808/.*.cmd d_iic/Linuxmod_AM1808/Module.symvers \
+		       d_iic/Linuxmod_AM1808/modules.order d_iic/Linuxmod_AM1808/.tmp_versions; \
+	else \
+		echo "Skipping d_iic.ko rebuild (EV3_KERNEL=$(EV3_KERNEL) not found); using prebuilt $@"; \
+	fi
 
 # Pack complete flashable 16MB EV3 1.10E firmware image (open_first/EV3-1.10E-custom.bin)
 firmware: all

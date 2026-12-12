@@ -329,7 +329,7 @@ char      *HwId = "03";
 #define   DEVICE_LOGBUF_SIZE    300                   //!< Device log buffer size (black layer buffer)
 #define   MIN_LIVE_UPDATE_TIME  10                    //!< [mS] Min sample time when live update
 
-#define   MIN_IIC_REPEAT_TIME   10                    //!< [mS] Min IIC device repeat time
+#define   MIN_IIC_REPEAT_TIME   1                     //!< [mS] Min IIC device repeat time (unlocked from 10 mS)
 #define   MAX_IIC_REPEAT_TIME   1000                  //!< [mS] Max IIC device repeat time
 
 #define   MAX_COMMAND_BYTECODES 64                    //!< Max number of byte codes in a debug terminal direct command
@@ -1195,10 +1195,20 @@ typedef   struct
 IICSTR;
 
 
+typedef   struct
+{
+  DATA8   Port;
+  DATA16  SpeedKHz;                           //!< 0 = auto (default 100 kHz, 10 kHz for NXT Sonar/Temp), or 1..500 kHz
+}
+IICSPEED;
+
+
 #define   IIC_SET_CONN            _IOWR('i',2,DEVCON)
 #define   IIC_READ_TYPE_INFO      _IOWR('i',3,IICCTL)
 #define   IIC_SETUP               _IOWR('i',5,IICDAT)
 #define   IIC_SET                 _IOWR('i',6,IICSTR)
+#define   IIC_SET_SPEED           _IOWR('i',7,IICSPEED)
+#define   IIC_GET_SPEED           _IOWR('i',8,IICSPEED)
 
 
 

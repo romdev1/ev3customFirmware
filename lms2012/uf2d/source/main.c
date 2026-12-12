@@ -59,6 +59,42 @@ static void set_active(int active)
     }
 }
 
+static void ensure_lun_file(void)
+{
+    char buf[64];
+    int fd = open("/sys/devices/platform/musb_hdrc/gadget/lun0/file", O_RDWR);
+    if (fd < 0) {
+        return;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n <= 0 || buf[0] == '\n' || buf[0] == '\0') {
+        if (write(fd, dev_path, strlen(dev_path)) < 0) {
+            /* ignored */
+        }
+    }
+    close(fd);
+}
+
+static void wait_nbd_ready(void)
+{
+    int tries;
+    for (tries = 0; tries < 50; tries++) {
+        char buf[32];
+        int fd = open("/sys/block/nbd0/size", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                if (strtoul(buf, NULL, 10) > 0) {
+                    return;
+                }
+            }
+        }
+        usleep(20000);
+    }
+}
+
 void logmsg(const char *fmt, ...)
 {
     va_list ap;
@@ -132,30 +168,67 @@ static void read_all(int fd, void *buf, size_t count)
     }
 }
 
+#define IO_CHUNK_BLOCKS 128U
+static uint8_t io_buf[sizeof(struct nbd_reply) + IO_CHUNK_BLOCKS * NBD_BLOCK_SIZE];
+
 static void handle_read(uint32_t block_no, uint32_t num_blocks)
 {
-    uint8_t buf[NBD_BLOCK_SIZE];
-    uint32_t i;
+    uint32_t done = 0;
+    int first = 1;
 
-    logmsg("read @%d len=%d", (int)block_no, (int)num_blocks);
     reply.error = 0;
-    write_all(sk, &reply, sizeof(reply));
 
-    for (i = 0; i < num_blocks; i++) {
-        read_block(block_no + i, buf);
-        write_all(sk, buf, sizeof(buf));
+    if (num_blocks == 0) {
+        write_all(sk, &reply, sizeof(reply));
+        return;
+    }
+
+    while (done < num_blocks) {
+        uint32_t chunk = num_blocks - done;
+        uint32_t i;
+        uint8_t *dst;
+        size_t total_len;
+
+        if (chunk > IO_CHUNK_BLOCKS) {
+            chunk = IO_CHUNK_BLOCKS;
+        }
+
+        if (first) {
+            memcpy(io_buf, &reply, sizeof(reply));
+            dst = io_buf + sizeof(reply);
+            total_len = sizeof(reply) + chunk * NBD_BLOCK_SIZE;
+            first = 0;
+        } else {
+            dst = io_buf;
+            total_len = chunk * NBD_BLOCK_SIZE;
+        }
+
+        for (i = 0; i < chunk; i++) {
+            read_block(block_no + done + i, dst + i * NBD_BLOCK_SIZE);
+        }
+
+        write_all(sk, io_buf, total_len);
+        done += chunk;
     }
 }
 
 static void handle_write(uint32_t block_no, uint32_t num_blocks)
 {
-    uint8_t buf[NBD_BLOCK_SIZE];
-    uint32_t i;
+    uint32_t done = 0;
 
-    logmsg("write @%d len=%d", (int)block_no, (int)num_blocks);
-    for (i = 0; i < num_blocks; i++) {
-        read_all(sk, buf, sizeof(buf));
-        write_block(block_no + i, buf);
+    while (done < num_blocks) {
+        uint32_t chunk = num_blocks - done;
+        uint32_t i;
+
+        if (chunk > IO_CHUNK_BLOCKS) {
+            chunk = IO_CHUNK_BLOCKS;
+        }
+
+        read_all(sk, io_buf, chunk * NBD_BLOCK_SIZE);
+        for (i = 0; i < chunk; i++) {
+            write_block(block_no + done + i, io_buf + i * NBD_BLOCK_SIZE);
+        }
+        done += chunk;
     }
 
     reply.error = 0;
@@ -251,7 +324,8 @@ int main(int argc, char **argv)
             return 0;
         }
 
-        sleep(1);
+        wait_nbd_ready();
+        ensure_lun_file();
         set_active(1);
 
         int status = 0;
@@ -259,13 +333,13 @@ int main(int argc, char **argv)
         set_active(0);
 
         if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-            sleep(2);
+            usleep(400000);
         } else {
             logmsg("abnormal child return, %d, exit: %d, signal: %d",
                    (int)pid,
                    WIFEXITED(status) ? WEXITSTATUS(status) : -1,
                    WIFSIGNALED(status) ? WTERMSIG(status) : -1);
-            sleep(5);
+            sleep(2);
         }
     }
 }
