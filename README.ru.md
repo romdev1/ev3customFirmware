@@ -1,42 +1,49 @@
-# LEGO MINDSTORMS EV3 Firmware 1.10E — Исходный код
+# LEGO MINDSTORMS EV3 — Кастомная прошивка (`V1.10M`)
 
-[![Build EV3 1.10E Firmware](https://github.com/romdev1/ev3sources/actions/workflows/build-firmware.yml/badge.svg)](https://github.com/romdev1/ev3sources/actions/workflows/build-firmware.yml)
+[![Build EV3 1.10E Firmware](https://github.com/romdev1/ev3customFirmware/actions/workflows/build-firmware.yml/badge.svg)](https://github.com/romdev1/ev3customFirmware/actions/workflows/build-firmware.yml)
 
 [English](README.md) | **Русский** | [Suomi](README.fi.md)
 
-Восстановленное полное дерево исходного кода и воспроизводимая среда сборки в Docker для прошивки **LEGO MINDSTORMS EV3 1.10E** (версия с поддержкой Microsoft MakeCode и виртуального USB-накопителя UF2). Проект основан на официально опубликованных исходниках LEGO `lms2012` (1.09) и побайтовом/дизассемблерном анализе оригинального образа `LME-EV3_Firmware_1.10E.bin`.
+Улучшенная кастомная прошивка на базе **LEGO MINDSTORMS EV3 1.10E** (форк [`romdev1/ev3sources`](https://github.com/romdev1/ev3sources)) с быстрым открытием виртуальной USB-флешки в Windows, снятыми ограничениями скорости I2C-датчиков, ускоренной загрузкой блока, отображением напряжения батареи в реальном времени и полной совместимостью с **BrickCode (WebHID и UF2)**, Microsoft MakeCode и официальным ПО LEGO EV3.
 
 ---
 
-## Что изменилось между 1.09 и 1.10E
+## Что добавлено и исправлено в кастомной прошивке (`V1.10M`)
 
-Побайтовое сравнение и анализ таблиц символов между официальной версией `1.09` и `LME-EV3_Firmware_1.10E.bin` показали, что около 98% прошивки совпадает с `1.09`. Все реальные отличия восстановлены в этом репозитории:
+| Возможность | Подробности |
+|---|---|
+| **Мгновенное открытие USB-флешки EV3** | Устранена проблема с 30–60-секундным зависанием Проводника Windows на стоковой 1.10E: `sys/init` загружает `d_usbdev.ko` с параметрами `stall=0 removable=1` (убирает таймауты SCSI из-за bulk-stall на контроллере TI MUSB), ждёт готовности `/dev/nbd0` и заранее снижает уровень `printk`. В `uf2d` добавлен пакетный обмен NBD по 64 КБ, предрасчёт FAT16-таблицы в RAM, кэш файловых дескрипторов, исправлены ошибки FAT16 (`dmesg.txt`, `FAT[0]=0xFFF8`, метка тома с пробелами), а запись метаданных Windows больше не вызывает ложных переподключений USB. |
+| **Сняты ограничения скорости I2C (`d_iic.ko` + `libc_input.so`)** | Убран программный лимит частоты опроса (`MIN_IIC_REPEAT_TIME`: `10 мс → 1 мс`, `IIC_TIMER_RESOLUTION`: `2 мс → 1 мс`, мгновенный запуск транзакций с `Time=0`). Частота шины по умолчанию поднята с 10 кГц до **100 кГц**, при этом автоопределение датчиков идёт на безопасных **10 кГц**, а для старых LEGO NXT `Sonar` и `Temp.` автоматически сохраняется **10 кГц**. Доступно управление скоростью **1–500 кГц** в рантайме (см. ниже). |
+| **Ускоренная загрузка EV3** | Инициализация Bluetooth (`hciattach` + `sdptool`), драйвера Wi-Fi (`rtl8192cu.ko`), `rc.local` и прогрев кэша вынесены в фон (`ev3init.sh` + `sys/init`), что экономит ~7–10 секунд до появления меню и USB. В `c_bt.c` добавлен безопасный повтор `hci_open_dev(0)` до появления `hci0`, поэтому Bluetooth работает без гонок. |
+| **Напряжение батареи на экране и маркировка прошивки** | В верхней статус-строке экрана (рядом со значками USB и батареи) постоянно выводится живое напряжение `X.XXV` (`c_ui.c`). В `Brick Info` отображается версия `Brick FW: V1.10M` и живая строка `общее/среднее на банку` (`X.XXV/X.XX`, ÷6 для 6×AA) в `Brick OS build:` *(аппаратно на плате EV3 один общий канал АЦП `Cell123456` на все 6 батареек последовательно)*. В `info_uf2.txt` добавлена пометка `(EV3-MOD 1.10M)` при сохранении `Board-ID: LEGO-EV3-v0` и `BYTECODE_VERSION 1.10`. |
+| **100% совместимость с BrickCode WebHID и ABI** | Интерфейс 0 HID (`f_rudolf`, `VID 0x0694`, `PID 0x0005`, `buflen=1024`) в `d_usbdev.ko` не изменён, а все существующие структуры и ioctl `/dev/lms_iic` (`IIC_SET_CONN`, `IIC_READ_TYPE_INFO`, `IIC_SETUP`, `IIC_SET`) сохраняют точный ARMv5 ABI для нативных ELF-программ BrickCode. |
 
-| Компонент | Статус относительно 1.09 | Подробности |
-|---|---|---|
-| Виртуальная машина `lms2012` (`lms2012`, `validate`, `c_branch`, `c_compare`, `c_math`, `c_move`, `c_timer`) | Только обновление версии | `VERS 1.10` + `#define EDUCATIONVERS` в `lms2012/source/lms2012.h`; `BYTECODE_VERSION 1.10` в `lms2012/source/bytecodes.h` (пересобранный бинарник совпадает с официальным 1.10E до байта: **122 762 Б**). |
-| `c_input`, `c_memory`, `c_output`, `c_sound` | Идентичны | Пересобранные `.so`-библиотеки совпадают с официальными 1.10E по размеру байт-в-байт. |
-| `c_com` (`libc_com.so`) | Только переключение макроса | Сборка с `#define EDUCATIONVERS` (переключает строки Apple MFi на `9YZJD9MXPZ` / `com.lego.education.ev3`). Добавлен `#include <linux/i2c.h>` в `c_i2c.c` для автономной сборки без PSP SDK. |
-| `c_ui` (`libc_ui.so`) | Изменена 1 функция | В `dLcdDrawBitmap()` (`c_ui/source/d_lcd.c`) добавлено обнуление отрицательных координат (`if (X0 < 0) X0 = 0; if (Y0 < 0) Y0 = 0;`). |
-| `uf2d` (`lms2012/uf2d/`) | **Новый демон (восстановлен на C)** | NBD-сервер виртуальной ФС FAT16 / UF2 на `/dev/nbd0` (65 000 × 512 Б), генерирует `info_uf2.txt`, `index.html`, `dmesg.txt`, виртуальные папки (`Projects`, `SD Card`, `USB Stick`, `Temporary Logs`, `Permanent Logs`), распаковывает `.uf2` и автоматически запускает `.rbf` через `ioctl(0x4400746c)` в `/dev/lms_usbdev`. |
-| `d_usbdev` (`d_usbdev/Linuxmod_AM1808/`) | **Композитный USB-драйвер** | Объединяет LEGO HID (`f_rudolf`) и `f_mass_storage` из Linux 2.6.33-rc4 (`file=/dev/nbd0`), добавляет `Device1Ioctl` (`0x4400746c`), sysfs-атрибут `lun0/active` и `shutdown_server()` с магическим сектором `{0x20da6d81, 0x747e09d4}` по смещению `50000 * 512`. См. `f_mass_storage_ev3_additions.c`. |
-| Остальные 11 модулей ядра (`d_*.ko`) | Идентичны | Без изменений относительно 1.09. |
-| Ядро Linux (`uImage`, 2.6.33-rc4) | 2 опции в `.config` | Точный `IKCONFIG` извлечён в `open_first/LEGOBoard.config`: `+CONFIG_BLK_DEV_NBD=y` и `+CONFIG_MUSB_PIO_ONLY=y` (вместо TI CPPI41 DMA). |
-| Загрузчик U-Boot (`open_first/uBoot`) | Обновлено окружение | Извлечён из 1.10E (`loadaddr=0xC0700000`, чтение ядра `0x200000`, убран флаг `quiet`). |
-| Скрипты rootfs и Wi-Fi (`open_first/rootfs_overlay/`) | Обновлены | `sys/init` запускает `uf2d&` и передаёт `file=/dev/nbd0` в `d_usbdev.ko`; `ev3init.sh` загружает `rtl8192cu.ko` (вместо `edimax01.ko`) и выполняет `/mnt/ramdisk/rc.local`. |
+### Управление скоростью I2C в рантайме (`1–500 кГц`)
+Скорость шины I2C можно менять на лету без перезагрузки блока:
+- **Глобально по умолчанию (sysfs):**
+  ```sh
+  echo 400 > /sys/module/d_iic/parameters/IicSpeed
+  ```
+- **По портам через запись в `/dev/lms_iic`** (`0–3` = порты датчиков 1–4, `*` = все порты, `0` кГц = вернуть авто-режим):
+  ```sh
+  echo "S0 400" > /dev/lms_iic   # Порт 1 -> 400 кГц
+  echo "S* 100" > /dev/lms_iic   # Все порты -> 100 кГц
+  echo "S0 0"   > /dev/lms_iic   # Вернуть авто-режим на порту 1
+  ```
+- **По портам через ioctl:** `IIC_SET_SPEED` (`_IOWR('i', 7, IICSPEED)`) и `IIC_GET_SPEED` (`_IOWR('i', 8, IICSPEED)`) на `/dev/lms_iic` (определены в `lms2012/lms2012/source/lms2012.h`).
 
 ---
 
 ## Быстрый старт: сборка через Docker
 
-Прилагаемый `Dockerfile` устанавливает **оригинальный кросс-компилятор LEGO EV3** (`Sourcery G++ Lite 2009q1-203`, GCC 4.3.3, glibc 2.8), благодаря чему собранные бинарники на 100% совместимы по ABI с блоком EV3.
+Прилагаемый `Dockerfile` устанавливает **оригинальный кросс-компилятор LEGO EV3** (`Sourcery G++ Lite 2009q1-203`, GCC 4.3.3, glibc 2.8) и подготавливает заголовки ядра EV3 Linux 2.6.33-rc4 с точными CRC символов `Module.symvers`, извлекаемыми напрямую из `uImage` (`lms2012/open_first/scripts/extract_symvers.py`). Благодаря этому и userspace, и модуль ядра `d_iic.ko` на 100% совместимы по ABI и `vermagic` с блоком EV3.
 
 ### 1. Сборка Docker-образа с тулчейном (один раз)
 ```bash
 docker build -t ev3-110e-builder .
 ```
 
-### 2. Компиляция всего userspace (`libc_*.so`, `lms2012`, `uf2d`)
+### 2. Компиляция userspace и `d_iic.ko` (`libc_*.so`, `lms2012`, `uf2d`, `d_iic.ko`)
 ```bash
 # Linux / macOS
 docker run --rm -v "$(pwd):/workspace" ev3-110e-builder all
@@ -59,24 +66,26 @@ lms2012/open_first/EV3-1.10E-custom.bin
 ```
 
 ### Автоматическая сборка в GitHub Actions
-При каждом пуше в `main`, pull request или ручном запуске (`Actions → Build EV3 1.10E Firmware → Run workflow`) автоматически собирается и проверяется 16 МБ образ прошивки, а `EV3-1.10E-custom.bin` и его контрольная сумма `.sha256` загружаются в артефакты сборки. При пуше тега версии (например, `git tag v1.10E && git push origin v1.10E`) автоматически создаётся **GitHub Release** с прикреплённым бинарным образом.
+При каждом пуше в `main`, pull request или ручном запуске (`Actions → Build EV3 1.10E Firmware → Run workflow`) автоматически собирается и проверяется 16 МБ образ прошивки, а `EV3-1.10E-custom.bin` и его контрольная сумма `.sha256` загружаются в артефакты сборки. При пуше тега версии (например, `git tag v1.10M && git push origin v1.10M`) автоматически создаётся **GitHub Release** с прикреплённым бинарным образом.
 
 ---
 
-## Пересборка `d_usbdev.ko` или ядра Linux (опционально)
+## Базовая архитектура (1.09 → 1.10E → `V1.10M`)
 
-Готовые `uBoot`, `uImage` и модули `d_*.ko` из 1.10E уже включены в репозиторий, поэтому редактировать и пересобирать весь userspace (`lms2012`, `c_*`, `uf2d`, UI `.rbf`, скрипты) можно сразу.
-
-Если потребуется изменить само ядро или `d_usbdev.ko`:
-1. Получите дерево исходного кода ядра EV3 Linux 2.6.33-rc4 (например, из `mindboards/ev3sources`).
-2. Соберите ядро с конфигом `lms2012/open_first/LEGOBoard.config`.
-3. Скопируйте `drivers/usb/gadget/f_mass_storage.c` (и `storage_common.c`) из дерева ядра в `lms2012/d_usbdev/Linuxmod_AM1808/` и примените 6 правок, описанных в `lms2012/d_usbdev/Linuxmod_AM1808/f_mass_storage_ev3_additions.c`.
-4. Соберите `d_usbdev.ko` против собранного дерева ядра тулчейном `arm-none-linux-gnueabi-` (2009q1-203).
+| Компонент | База 1.10E | Изменения в кастомной `V1.10M` |
+|---|---|---|
+| ВМ `lms2012` и `libc_input.so` | `VERS 1.10`, `EDUCATIONVERS`, `BYTECODE_VERSION 1.10` | `MIN_IIC_REPEAT_TIME = 1`, добавлены ioctl `IIC_SET_SPEED` / `IIC_GET_SPEED`. |
+| `libc_com.so` | `EDUCATIONVERS` (строки Apple MFi) | Повтор `hci_open_dev(0)` в `c_bt.c` для фонового старта Bluetooth без гонок. |
+| `libc_ui.so` | Исправление `dLcdDrawBitmap()` | Маркировка `V1.10M`, живое напряжение в статус-строке (`X.XXV`) и в `Brick Info` (`X.XXV/X.XX`). |
+| `uf2d` (`lms2012/uf2d/`) | Восстановленный FAT16 / UF2 NBD-демон на `/dev/nbd0` | Батчинг NBD 64 КБ, кэш FAT16 и fd, исправления FAT16, фильтрация не-UF2 записей, метка `EV3-MOD 1.10M`. |
+| `d_iic.ko` (`lms2012/d_iic/`) | Собирается в Docker/CI из исходников с точными CRC `uImage` | Таймер 1 мс, мгновенные `Time=0`, 100 кГц по умолчанию (10 кГц для автоопределения и NXT Sonar/Temp), управление 1–500 кГц в рантайме. |
+| `d_usbdev.ko` | Готовый 1.10E композитный HID + Mass Storage драйвер | Загружается с `stall=0 removable=1` в `sys/init`; интерфейс 0 (HID) не затронут. |
+| `uBoot`, `uImage`, `rootfs_overlay` | U-Boot 1.10E, Linux 2.6.33-rc4 (`NBD=y`, `MUSB_PIO_ONLY=y`), `rtl8192cu.ko` | Фоновый запуск Bluetooth/Wi-Fi в `ev3init.sh`; ожидание `nbd0` и ранний `printk` в `sys/init`. |
 
 ---
 
 ## Лицензия и благодарности
 
 - Оригинальная прошивка `lms2012`: Copyright (C) 2010–2013 The LEGO Group, распространяется под лицензией **GPL-2.0-or-later** (см. [LICENSE](LICENSE)).
-- Восстановленные изменения 1.10E (`uf2d`, правки `d_usbdev`, исправление `dLcdDrawBitmap`, переносной `Makefile`, `Dockerfile`) распространяются под той же лицензией **GPL-2.0-or-later**.
-- LEGO® и MINDSTORMS® являются товарными знаками The LEGO Group; проект является независимой реконструкцией сообщества и не аффилирован с The LEGO Group.
+- Восстановленные изменения 1.10E и доработки кастомной прошивки `V1.10M` (`uf2d`, `d_iic`, `c_ui`, `c_bt`, скрипты запуска, `Makefile`, `Dockerfile`) распространяются под той же лицензией **GPL-2.0-or-later**.
+- LEGO® и MINDSTORMS® являются товарными знаками The LEGO Group; проект является независимой разработкой сообщества и не аффилирован с The LEGO Group.
