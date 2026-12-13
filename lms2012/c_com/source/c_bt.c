@@ -1297,6 +1297,11 @@ void      BtTurnOnSeq(void)
       BtInstance.NoOfConnDevs         =   0;
 
       BtInstance.HciSocket.Socket = hci_open_dev( 0 );
+      if (BtInstance.HciSocket.Socket < 0)
+      {
+        /* hciattach may still be initializing in background; retry on next tick */
+        break;
+      }
       ioctl(BtInstance.HciSocket.Socket, HCIDEVDOWN, 0);
       ioctl(BtInstance.HciSocket.Socket, HCIDEVUP, 0);
 

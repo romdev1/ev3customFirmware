@@ -59,9 +59,13 @@ STRING="${STRING%?}"
 #Invert string
 STRING=`echo $STRING | sed "s/\(.*\):\(.*\):\(.*\):\(.*\):\(.*\):\(.*\)/\6:\5:\4:\3:\2:\1/"`
 
-sleep 2
-hciattach /dev/ttyS2 texas 2000000 "flow" "nosleep" $STRING
-sdptool add SP
-
-insmod /lib/modules/2.6.33-rc4/kernel/drivers/net/wireless/rtl8192cu.ko
-. /mnt/ramdisk/rc.local || :
+# Bring up Bluetooth (hciattach + sdptool), Wi-Fi driver, and rc.local in background
+# so lms2012, uf2d, and USB enumeration start ~7-10 seconds faster.
+# c_bt.c retries hci_open_dev(0) cleanly until hci0 appears.
+(
+  sleep 1
+  hciattach /dev/ttyS2 texas 2000000 "flow" "nosleep" "$STRING"
+  sdptool add SP
+  insmod /lib/modules/2.6.33-rc4/kernel/drivers/net/wireless/rtl8192cu.ko
+  [ -r /mnt/ramdisk/rc.local ] && . /mnt/ramdisk/rc.local
+) > /dev/null 2>&1 &

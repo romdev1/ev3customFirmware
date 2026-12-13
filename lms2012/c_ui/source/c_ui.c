@@ -766,14 +766,9 @@ RESULT    cUiInit(void)
 #endif
   }
 
-  if (SPECIALVERS < '0')
-  {
-    snprintf(UiInstance.FwVers,FWVERS_SIZE,"V%4.2f",VERS);
-  }
-  else
-  {
-    snprintf(UiInstance.FwVers,FWVERS_SIZE,"V%4.2f%c",VERS,SPECIALVERS);
-  }
+  /* Mark custom firmware as V1.10M (fits Brick Info's 7-byte GET_FW_VERS buffer)
+   * while keeping VERS=1.10 / BYTECODE_VERSION=1.10 intact for full compatibility. */
+  snprintf(UiInstance.FwVers,FWVERS_SIZE,"V%4.2fM",VERS);
 
 
   snprintf(Buffer,32,"%s %s",__DATE__,__TIME__);
@@ -1924,6 +1919,14 @@ void      cUiUpdateTopline(void)
       dLcdFillRect((*UiInstance.pLcd).Lcd,FG_COLOR,100,2,5,6);
     }
 #endif
+
+    // Show live battery pack voltage in top bar (TINY_FONT = 5px/char, 25px at x=113..137,
+    // cleanly between centered brick name and USB icon at x=144)
+    {
+      char VoltBuf[10];
+      snprintf(VoltBuf,sizeof(VoltBuf),"%4.2fV",(float)UiInstance.Vbatt);
+      dLcdDrawText((*UiInstance.pLcd).Lcd,FG_COLOR,113,2,TINY_FONT,(DATA8*)VoltBuf);
+    }
 
     // Show battery
     V   =  (DATA16)(UiInstance.Vbatt * 1000.0);
@@ -7012,12 +7015,15 @@ void      cUiRead(void)
 
     case GET_OS_BUILD :
     {
+      char BattInfo[16];
+      /* Show live total battery voltage + average per-cell voltage (6xAA) in Brick Info (11-byte buf) */
+      snprintf(BattInfo,sizeof(BattInfo),"%4.2fV/%3.2f",(float)UiInstance.Vbatt,(float)(UiInstance.Vbatt / 6.0f));
       Lng           = *(DATA8*)PrimParPointer();
       pDestination  =  (DATA8*)PrimParPointer();
 
       if (VMInstance.Handle >= 0)
       {
-        Data8  =  (DATA8)strlen((char*)UiInstance.OsBuild) + 1;
+        Data8  =  (DATA8)strlen(BattInfo) + 1;
         if ((Lng > Data8) || (Lng == -1))
         {
           Lng  =  Data8;
@@ -7026,7 +7032,7 @@ void      cUiRead(void)
       }
       if (pDestination != NULL)
       {
-        snprintf((char*)pDestination,Lng,"%s",UiInstance.OsBuild);
+        snprintf((char*)pDestination,Lng,"%s",BattInfo);
       }
     }
     break;

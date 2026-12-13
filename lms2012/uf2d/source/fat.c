@@ -107,7 +107,7 @@ static const uint8_t boot_sector_hdr[62] = {
 };
 
 static const char info_uf2_text[] =
-    "UF2 Bootloader v0.1.0 F\r\n"
+    "UF2 Bootloader v0.1.0 F (EV3-MOD 1.10M)\r\n"
     "Model: Mindstorms EV3\r\n"
     "Board-ID: LEGO-EV3-v0\r\n";
 

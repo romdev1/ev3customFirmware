@@ -49,6 +49,4 @@ chmod 666 /dev/lms_sound
 chmod 666 /dev/lms_iic
 chmod 666 /dev/lms_bt
 
-cd ..
-ls -R > /dev/null
-cd sys
+(cd .. && ls -R > /dev/null 2>&1) &
